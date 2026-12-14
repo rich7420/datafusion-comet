@@ -215,26 +215,30 @@ class CometFuzzIcebergSuite extends CometFuzzIcebergBase {
         .collect()
         .headOption
         .map(_.get(0))
-        // Skip NaN, whose equality semantics differ, so the sampled literal is well-behaved.
+        // Skip NaN and zero, whose equality semantics differ. The serde leaves floating-point
+        // comparisons with them to the filter above the scan.
         .filterNot {
-          case d: Double => d.isNaN
-          case f: Float => f.isNaN
+          case d: Double => d.isNaN || d == 0.0
+          case f: Float => f.isNaN || f == 0.0f
           case _ => false
         }
 
-      sample.foreach { v =>
-        val (_, cometPlan) = checkSparkAnswer(df.where(col(name) === lit(v)))
-        val scans = collectIcebergNativeScans(cometPlan)
-        assert(scans.length == 1, s"expected one native scan for '$name'\n$cometPlan")
-        val pushed = distinctResiduals(scans.head).nonEmpty
-        if (isPushable(field.dataType)) {
-          assert(
-            pushed,
-            s"expected a pushed residual for pushable column '$name' (${field.dataType})")
-        } else {
-          assert(
-            !pushed,
-            s"expected no residual pushdown for gated column '$name' (${field.dataType})")
+      // With partial pushdown on, the inferred null check alone would count as pushed.
+      withSQLConf(CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.key -> "false") {
+        sample.foreach { v =>
+          val (_, cometPlan) = checkSparkAnswer(df.where(col(name) === lit(v)))
+          val scans = collectIcebergNativeScans(cometPlan)
+          assert(scans.length == 1, s"expected one native scan for '$name'\n$cometPlan")
+          val pushed = distinctResiduals(scans.head).nonEmpty
+          if (isPushable(field.dataType)) {
+            assert(
+              pushed,
+              s"expected a pushed residual for pushable column '$name' (${field.dataType})")
+          } else {
+            assert(
+              !pushed,
+              s"expected no residual pushdown for gated column '$name' (${field.dataType})")
+          }
         }
       }
     }

@@ -80,7 +80,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       val OR = "Or"
       val NOT = "Not"
       // The only UnboundTerm shape this serde converts. The others, UnboundTransform and (on
-      // Iceberg versions that have it) UnboundExtract, are declined; see icebergExprToProto.
+      // Iceberg versions that have it) UnboundExtract, are declined; see referencedColumn.
       val NAMED_REFERENCE = "NamedReference"
     }
   }
@@ -911,34 +911,61 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
    *   - An exception means reflection over Iceberg's expression API did something unexpected, so
    *     no such decision was reached. It propagates instead of folding into `None`, which would
    *     make the two indistinguishable; see [[serializeResidual]].
+   *
+   * With `partialPushdown`, an AND outside a NOT that does not convert whole pushes the conjuncts
+   * that do.
    */
   def icebergExprToProto(
       icebergExpr: Any,
       output: Seq[Attribute],
-      pageIndexUnsupportedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] = {
+      pageIndexUnsupportedColumns: Set[String],
+      partialPushdown: Boolean): Option[OperatorOuterClass.IcebergPredicate] =
+    icebergExprToProto(
+      icebergExpr,
+      output.map(attr => attr.name -> attr).toMap,
+      pageIndexUnsupportedColumns,
+      dropUnconvertedConjuncts = partialPushdown,
+      underNot = false,
+      parentIsAnd = false)
+
+  /**
+   * `dropUnconvertedConjuncts` lets an AND outside a NOT push the conjuncts that convert when the
+   * others do not. `underNot` is true beneath a NOT. The native side pushes that NOT down to the
+   * leaves, so a leaf whose negation the native reader evaluates differently from Spark is
+   * declined. `parentIsAnd` is true for the child of an AND, whose `attributes` already reflect
+   * the `NOT_NULL` conjuncts of the whole chain.
+   */
+  private def icebergExprToProto(
+      icebergExpr: Any,
+      attributes: Map[String, Attribute],
+      pageIndexUnsupportedColumns: Set[String],
+      dropUnconvertedConjuncts: Boolean,
+      underNot: Boolean,
+      parentIsAnd: Boolean): Option[OperatorOuterClass.IcebergPredicate] = {
     val exprClass = icebergExpr.getClass
-    val attributeMap = output.map(attr => attr.name -> attr).toMap
+    def call(method: String): Any =
+      IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
+    def convertChild(
+        child: Any,
+        underNot: Boolean,
+        childAttributes: Map[String, Attribute],
+        parentIsAnd: Boolean) =
+      icebergExprToProto(
+        child,
+        childAttributes,
+        pageIndexUnsupportedColumns,
+        dropUnconvertedConjuncts,
+        underNot,
+        parentIsAnd)
 
     if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
-      val operation = IcebergReflection.getMethod(exprClass, "op").invoke(icebergExpr).toString
-      val term = IcebergReflection.getMethod(exprClass, "term").invoke(icebergExpr)
+      val operation = call("op").toString
 
-      // Only a bare column reference converts. UnboundTransform (and UnboundExtract, on Iceberg
-      // versions that have it) answers ref() with its *source* column, so reading the name off
-      // it would push `bucket(4, id) = 2` as `id = 2` and drop every matching row whose id is
-      // not 2. CometScanRule declines a non-identity transform at planning time, but only when
-      // the residual is a bare predicate rather than one under AND/OR/NOT, so the term shape is
-      // checked here too rather than assumed.
-      if (!term.getClass.getName.endsWith(Constants.ExpressionTypes.NAMED_REFERENCE)) {
-        None
-      } else {
-        val columnName =
-          IcebergReflection.getMethod(term.getClass, "name").invoke(term).asInstanceOf[String]
-
+      referencedColumn(call("term")).flatMap { columnName =>
         // Iceberg names a nested reference by its dotted path ("struct.field"), which never matches
         // a top-level scan output attribute, so a residual on a nested field drops here. That miss
         // is also why the top-level-only pageIndexUnsupportedColumns gate below stays sound.
-        attributeMap.get(columnName).flatMap { attribute =>
+        attributes.get(columnName).flatMap { attribute =>
           import Constants.Operations._
           import OperatorOuterClass.IcebergPredicateOperator
           // iceberg-rust binds accessors only for primitive fields. Containers cannot be partition
@@ -952,6 +979,20 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
               case IS_NULL => Some(unaryPredicate(columnName, IcebergPredicateOperator.IsNull))
               case IS_NOT_NULL | NOT_NULL =>
                 Some(unaryPredicate(columnName, IcebergPredicateOperator.NotNull))
+              // Iceberg converts Spark's null-safe `id <=> 1` to `id = 1`, which Spark evaluates
+              // to false for a NULL id and the native reader to NULL. Both reject the row, but
+              // for `NOT (id <=> 1)` Spark keeps it while the native reader still drops it. A
+              // NOT_NULL conjunct of an enclosing AND makes the column non-nullable here.
+              case EQ if underNot && attribute.nullable => None
+              // Spark sorts every NaN above all numbers. The native row filter sorts negative NaNs
+              // below them, and iceberg-rust prunes row groups on min/max statistics that can
+              // leave NaN out, or hold it as both when parquet-mr 1.9 or earlier starts a row
+              // group with NaN. The pinned revision includes apache/iceberg-rust#3502, which fixes
+              // the NaN-bound row-group pruning; page-index and row-filter semantics still need
+              // checking before relaxing this exclusion (#7588).
+              case LT | LT_EQ | GT | GT_EQ
+                  if attribute.dataType == FloatType || attribute.dataType == DoubleType =>
+                None
               case op if binaryOps.contains(op) =>
                 binaryPredicate(exprClass, icebergExpr, columnName, attribute, binaryOps(op))
               case IN => setPredicate(exprClass, icebergExpr, columnName, attribute)
@@ -962,43 +1003,80 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
         }
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.AND)) {
-      val left = icebergExprToProto(
-        IcebergReflection.getMethod(exprClass, "left").invoke(icebergExpr),
-        output,
-        pageIndexUnsupportedColumns)
-      val right = icebergExprToProto(
-        IcebergReflection.getMethod(exprClass, "right").invoke(icebergExpr),
-        output,
-        pageIndexUnsupportedColumns)
+      // A row whose column is NULL fails a conjunct `NOT_NULL(column)`, so the whole AND is
+      // false in Spark and the native reader alike. The other conjuncts can then treat the column
+      // as non-nullable. Spark infers that conjunct for the columns a filter compares, so it keeps
+      // `c = false`, which Spark rewrites to `NOT c`, pushable on a nullable boolean. The root of
+      // an AND chain collects the `NOT_NULL` columns of the whole chain, which child ANDs reuse.
+      val nonNullAttributes =
+        if (parentIsAnd) {
+          attributes
+        } else {
+          attributes ++ notNullColumns(icebergExpr).flatMap { name =>
+            attributes.get(name).map(attribute => name -> attribute.withNullability(false))
+          }
+        }
+      val left = convertChild(call("left"), underNot, nonNullAttributes, parentIsAnd = true)
+      val right = convertChild(call("right"), underNot, nonNullAttributes, parentIsAnd = true)
       (left, right) match {
-        // Push the residual only if it converts whole. Dropping a conjunct is safe in positive
-        // position but strengthens the predicate under a NOT (De Morgan), which would wrongly
-        // prune, and tracking polarity across arbitrary nesting is error prone. So an
-        // unconvertible conjunct elides the whole residual; the post-scan CometFilter is exact.
         case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = true, l, r))
+        // Dropping a conjunct weakens the predicate, and the filter above the scan stays exact.
+        // Under a NOT it would strengthen the predicate (De Morgan) and wrongly prune, so every
+        // descendant of a NOT must convert.
+        case (l, r) if dropUnconvertedConjuncts && !underNot => l.orElse(r)
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.OR)) {
-      val left = icebergExprToProto(
-        IcebergReflection.getMethod(exprClass, "left").invoke(icebergExpr),
-        output,
-        pageIndexUnsupportedColumns)
-      val right = icebergExprToProto(
-        IcebergReflection.getMethod(exprClass, "right").invoke(icebergExpr),
-        output,
-        pageIndexUnsupportedColumns)
+      val left = convertChild(call("left"), underNot, attributes, parentIsAnd = false)
+      val right = convertChild(call("right"), underNot, attributes, parentIsAnd = false)
       // Dropping a disjunct would strengthen the predicate and wrongly prune, so require both.
       (left, right) match {
         case (Some(l), Some(r)) => Some(logicalPredicate(isAnd = false, l, r))
         case _ => None
       }
     } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.NOT)) {
-      val child = IcebergReflection.getMethod(exprClass, "child").invoke(icebergExpr)
-      icebergExprToProto(child, output, pageIndexUnsupportedColumns).map(notPredicate)
+      convertChild(call("child"), underNot = true, attributes, parentIsAnd = false)
+        .map(notPredicate)
     } else {
       // Anything else, such as Expressions.alwaysTrue or alwaysFalse, or a node type a future
       // Iceberg introduces, carries no pushdown this serde can express.
       None
+    }
+  }
+
+  /**
+   * The column a predicate term names, if the term is a bare column reference. UnboundTransform
+   * (and UnboundExtract, on Iceberg versions that have it) answers ref() with its *source*
+   * column, so reading the name off it would push `bucket(4, id) = 2` as `id = 2` and drop every
+   * matching row whose id is not 2. CometScanRule declines a non-identity transform at planning
+   * time, but only when the residual is a bare predicate rather than one under AND/OR/NOT, so the
+   * term shape is checked here too rather than assumed.
+   */
+  private def referencedColumn(term: Any): Option[String] =
+    if (term.getClass.getName.endsWith(Constants.ExpressionTypes.NAMED_REFERENCE)) {
+      Some(IcebergReflection.getMethod(term.getClass, "name").invoke(term).asInstanceOf[String])
+    } else {
+      None
+    }
+
+  /**
+   * `columns` plus those that a `NOT_NULL` conjunct of this AND chain checks by bare reference.
+   */
+  private def notNullColumns(icebergExpr: Any, columns: Set[String] = Set.empty): Set[String] = {
+    import Constants.Operations._
+    val exprClass = icebergExpr.getClass
+    def call(method: String): Any =
+      IcebergReflection.getMethod(exprClass, method).invoke(icebergExpr)
+    if (exprClass.getName.endsWith(Constants.ExpressionTypes.AND)) {
+      val left = notNullColumns(call("left"), columns)
+      notNullColumns(call("right"), left)
+    } else if (exprClass.getName.endsWith(Constants.ExpressionTypes.UNBOUND_PREDICATE)) {
+      call("op").toString match {
+        case IS_NOT_NULL | NOT_NULL => referencedColumn(call("term")).fold(columns)(columns + _)
+        case _ => columns
+      }
+    } else {
+      columns
     }
   }
 
@@ -1012,9 +1090,10 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
   private[operator] def serializeResidual(
       residual: Any,
       output: Seq[Attribute],
-      pageIndexUnsupportedColumns: Set[String]): Option[OperatorOuterClass.IcebergPredicate] =
+      pageIndexUnsupportedColumns: Set[String],
+      partialPushdown: Boolean): Option[OperatorOuterClass.IcebergPredicate] =
     try {
-      icebergExprToProto(residual, output, pageIndexUnsupportedColumns)
+      icebergExprToProto(residual, output, pageIndexUnsupportedColumns, partialPushdown)
     } catch {
       case e: Exception =>
         val msg = "Iceberg reflection failure: Failed to convert residual expression " +
@@ -1108,8 +1187,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
 
   /**
    * Builds a predicate literal from its Iceberg value and the column's Spark type. Returns None
-   * for null (IS NULL is a separate op) and for Spark types this serde does not map to an
-   * IcebergLiteral, so the predicate degrades to no pushdown rather than an incorrect one.
+   * for null (IS NULL is a separate op), for Spark types that cannot be mapped safely to an
+   * IcebergLiteral, and for float literals the native reader compares differently from Spark.
    * Columns backed by Parquet FIXED_LEN_BYTE_ARRAY (decimal/uuid/fixed) or BYTE_ARRAY (binary)
    * are dropped earlier by the column gate in icebergExprToProto and never reach here.
    */
@@ -1127,9 +1206,22 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
       case _: ByteType | _: ShortType | _: IntegerType =>
         builder.setIntVal(value.asInstanceOf[java.lang.Number].intValue())
       case _: LongType => builder.setLongVal(value.asInstanceOf[java.lang.Number].longValue())
-      case _: FloatType => builder.setFloatVal(value.asInstanceOf[java.lang.Number].floatValue())
+      // The native reader compares floats by bit pattern, so -0.0 does not equal 0.0 as it does
+      // in Spark. Any other literal except NaN compares the same way in both. A FLOAT literal must
+      // also narrow exactly, or the native reader would compare against a different value.
+      case _: FloatType =>
+        val number = value.asInstanceOf[java.lang.Number]
+        val narrowed = number.floatValue()
+        if (narrowed.isNaN || narrowed == 0.0f || narrowed.toDouble != number.doubleValue()) {
+          return None
+        }
+        builder.setFloatVal(narrowed)
       case _: DoubleType =>
-        builder.setDoubleVal(value.asInstanceOf[java.lang.Number].doubleValue())
+        val double = value.asInstanceOf[java.lang.Number].doubleValue()
+        if (double.isNaN || double == 0.0) {
+          return None
+        }
+        builder.setDoubleVal(double)
       case _: DateType => builder.setDateVal(value.asInstanceOf[java.lang.Number].intValue())
       case _: StringType => builder.setStringVal(value.toString)
       case _: TimestampType =>
@@ -1301,6 +1393,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     // schema so a filter column projected out of the scan output is still recognized.
     val pageIndexUnsupportedColumns =
       IcebergReflection.pageIndexUnsupportedColumns(metadata.tableSchema)
+    val partialPushdown = CometConf.COMET_ICEBERG_PARTIAL_PUSHDOWN_ENABLED.get()
 
     // iceberg-rust reads every leaf of a projected column that the task schema holds. Reading with
     // the pruned task schema skips the nested fields Spark's schema pruning removed, which the
@@ -1336,6 +1429,7 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
     commonBuilder.setMetadataLocation(metadata.metadataLocation)
     commonBuilder.setDataFileConcurrencyLimit(
       CometConf.COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT.get())
+    commonBuilder.setNarrowTypeCheck(CometConf.COMET_ICEBERG_NARROW_TYPE_CHECK_ENABLED.get())
     metadata.catalogName.foreach(commonBuilder.setCatalogName)
     (metadata.catalogProperties + ioTimeoutProperty()).foreach { case (key, value) =>
       commonBuilder.putCatalogProperties(key, value)
@@ -1463,7 +1557,8 @@ object CometIcebergNativeScan extends CometOperatorSerde[CometBatchScanExec] wit
                   serializeResidual(
                     residualMethod.invoke(task),
                     output,
-                    pageIndexUnsupportedColumns)
+                    pageIndexUnsupportedColumns,
+                    partialPushdown)
 
                 residualExprOpt.foreach { residual =>
                   taskBuilder.setResidualIdx(pools.internResidual(residual))
