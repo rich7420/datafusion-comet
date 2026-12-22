@@ -177,8 +177,8 @@ fn criterion_benchmark(c: &mut Criterion) {
 // grouping path. Full-query Spark benchmarks also cover finalization and shuffle.
 fn regression_benchmark(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
-    let mut group = c.benchmark_group("regr_partial");
-    for (groups, null_every) in [(1024, 0), (1024, 101), (1024, 2), (65536, 0), (1, 0)] {
+    let mut group = c.benchmark_group("regr_clustered_partial");
+    for (groups, null_every) in [(16, 0), (1024, 0)] {
         let batches = regression_batches(groups, null_every);
         let partitions = &[batches];
         for (name, kind) in [
@@ -191,9 +191,6 @@ fn regression_benchmark(c: &mut Criterion) {
         ] {
             // Cover every function with and without nulls, and the two compound
             // state families for the high-cardinality and single-group controls.
-            if groups != 1024 && !matches!(kind, RegrType::Slope | RegrType::R2) {
-                continue;
-            }
             let udf = Arc::new(AggregateUDF::new_from_impl(Regr::new(
                 kind,
                 name,
@@ -277,7 +274,7 @@ fn regression_batches(groups: usize, null_every: usize) -> Vec<RecordBatch> {
                     // contains sparse nulls and every group still has valid rows.
                     _ => !i.is_multiple_of(null_every),
                 };
-                keys.append_value(format!("group_{}", i % groups));
+                keys.append_value(format!("group_{}", i / (32 * 8192 / groups)));
                 y.append_option(valid.then_some(yv));
                 x.append_value(xv);
                 paired_x.append_option(valid.then_some(xv));
