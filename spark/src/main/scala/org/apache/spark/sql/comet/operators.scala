@@ -1021,6 +1021,31 @@ abstract class CometNativeExec extends CometExec {
     // Find planning data within this stage (stops at shuffle boundaries).
     val (commonByKey, perPartitionByKey) = PlanDataInjector.findAllPlanData(this)
 
+    serializedPlanOpt.plan.foreach { bytes =>
+      val proto = Operator.parseFrom(bytes)
+      val icebergLeaves = CometExec.nativeLeaves(proto).filter(_.hasIcebergScan)
+      if (icebergLeaves.exists(_.getIcebergScan.getCommon.getRequiredSchemaCount == 0)) {
+        def shape(op: Operator, indent: String): String =
+          s"$indent${op.getOpStructCase}#${op.getPlanId}" +
+            op.getChildrenList.asScala.map(child => "\n" + shape(child, indent + "  ")).mkString
+        val scanKeys = icebergLeaves.flatMap(IcebergPlanDataInjector.getKey)
+        val schemas = scanKeys.map { key =>
+          val count = commonByKey.get(key).map { data =>
+            OperatorOuterClass.IcebergScanCommon.parseFrom(data).getRequiredSchemaCount
+          }
+          s"$key=$count"
+        }
+        logError(
+          s"CAUSE_BLOCK ${nodeName}#${id} fingerprint=${PlanDataInjector.planFingerprint(bytes)}")
+        logError(
+          s"CAUSE_NODES ${this.collect { case p => s"${p.nodeName}#${p.id}" }.mkString(",")}")
+        logError(s"CAUSE_COMMON_KEYS ${commonByKey.keys.toSeq.sorted.mkString(",")}")
+        logError(s"CAUSE_SCAN_SCHEMAS ${schemas.mkString(",")}")
+        logError("CAUSE_SPARK_TREE\n" + this.treeString)
+        logError("CAUSE_PROTO_TREE\n" + shape(proto, ""))
+      }
+    }
+
     // Collect the input batches from the child operators. Non-shuffle inputs become
     // RDD[ArrowArrayStream] (one stream per partition, exported via the C Stream Interface
     // for native consumption); shuffle inputs stay as CometShuffledBatchRDD.

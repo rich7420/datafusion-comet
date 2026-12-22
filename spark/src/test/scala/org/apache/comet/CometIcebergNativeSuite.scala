@@ -6743,6 +6743,17 @@ class CometIcebergNativeSuite
   // Spark's V2 path.
   test("AQE DPP - V2 broadcast query stage creation order (SPARK-34637)") {
     assume(icebergAvailable, "Iceberg not available")
+    NativeBase.load()
+    val loadedLibrary = Option(NativeBase.bundledLibrary()).getOrElse {
+      throw new IllegalStateException("Expected the pinned bundled native library")
+    }
+    val loadedHash = java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(java.nio.file.Files.readAllBytes(loadedLibrary.toPath))
+      .map(b => f"${b & 0xff}%02x")
+      .mkString
+    logError(s"CAUSE_NATIVE ${loadedLibrary.getAbsolutePath} sha256=$loadedHash")
+    assert(loadedHash == "5fb24c1918f20d5093d2030a2d55a52c3a7c293f9125ae2cc2d4cb133b686f4d")
     withTempIcebergDir { warehouseDir =>
       withSQLConf(
         "spark.sql.catalog.aqe_cat" -> "org.apache.iceberg.spark.SparkCatalog",
